@@ -1,0 +1,139 @@
+name: Build ZWRT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "配置文件路径"
+        required: true
+        default: "configs/my.config"
+      enable_ccache:
+        description: "启用 ccache + dl 缓存加速"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential gcc g++ make git python3 python3-pip \
+            libncurses-dev libssl-dev libelf-dev zlib1g-dev liblzma-dev bzip2 \
+            ccache rsync unzip zip file wget curl patch pkgconf \
+            autoconf automake libtool binutils bison flex gawk gettext \
+            texinfo subversion swig time xsltproc zstd cpio
+
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Show available zte targets
+        run: |
+          echo "==== target/linux/zte 目录 ===="
+          ls -1 zwrt/target/linux/zte || true
+          echo "==== zx279132 子目录 ===="
+          ls -1 zwrt/target/linux/zte/zx279132 2>/dev/null || true
+
+      - name: Restore ccache and dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-
+
+      - name: Update and install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          cp "${CONFIG_FILE}" zwrt/.config
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          fi
+          cd zwrt
+          make defconfig
+          echo "==== 生效的目标 ===="
+          grep -E '^CONFIG_TARGET_zte' .config || true
+          if ! grep -q '^CONFIG_TARGET_zte_zx279132=y' .config; then
+            echo "!! 目标 zx279132 未生效：CI 必须终止，避免空镜像编译 4 小时"
+            echo "==== 当前源码里 zte 下可用子目标 ===="
+            ls -1 target/linux/zte || true
+            exit 1
+          fi
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
+          make -j$(nproc) || make -j1 V=s
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            echo "===== ccache 命中率 ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p release
+          find zwrt/bin/targets/zte/zx279132 -maxdepth 1 -type f -exec cp -v {} release/ \; || true
+          ls -lh release/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g7615v1-${{ steps.zwrt.outputs.sha }}
+          path: release/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - Source: fxfall/ZWRT@next (${{ steps.zwrt.outputs.sha }})
+            - Config: ${{ inputs.config_file || 'configs/my.config' }}
+            - Device: ZTE ZXHN G7615 V1 (zx279132 / zte_g7615)
+          files: release/*
